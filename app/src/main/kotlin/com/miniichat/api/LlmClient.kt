@@ -114,7 +114,7 @@ class LlmClient {
         modelId: String,
         messages: List<ChatMessage>,
         stream: Boolean,
-        temperature: Float
+        temperature: Float?
     ): String {
         val msgsJson = kotlinx.serialization.json.buildJsonArray {
             for (m in messages) {
@@ -135,10 +135,11 @@ class LlmClient {
         val obj = buildJsonObject {
             put("model", modelId)
             put("stream", stream)
-            put("temperature", temperature)
+            if (temperature != null) put("temperature", temperature)
             put("messages", msgsJson)
             for ((k, v) in provider.extraBody) {
                 if (k.isBlank()) continue
+                if (k == "temperature" && temperature == null) continue
                 put(k, coerceToJson(v))
             }
         }
@@ -172,73 +173,99 @@ class LlmClient {
         return ids.distinct().sorted()
     }
 
-    /** Single non-streaming completion (used by the wiki librarian). */
+    /** Single non-streaming completion (wiki librarian, dictation pre-processing). */
     suspend fun complete(
         provider: ProviderConfig,
         settings: AppSettings,
         modelId: String,
-        messages: List<ChatMessage>
+        messages: List<ChatMessage>,
+        temperature: Float? = null,
+        onTemperatureRejected: () -> Unit = {}
     ): String {
         val sb = StringBuilder()
-        chatStream(provider, settings.copy(stream = false), modelId, messages).collect { sb.append(it) }
+        chatStream(provider, settings.copy(stream = false), modelId, messages, temperature, onTemperatureRejected)
+            .collect { sb.append(it) }
         return sb.toString()
     }
 
+    /**
+     * @param temperature value to send, or null to leave the field out (model default).
+     *   Resolve it with [ModelCaps.effectiveTemperature] first.
+     * @param onTemperatureRejected called when the server answered 400 because of the temperature;
+     *   the request is then repeated once without it (nothing was generated yet), and the caller
+     *   should remember the model so it isn't sent again.
+     */
     fun chatStream(
         provider: ProviderConfig,
         settings: AppSettings,
         modelId: String,
-        messages: List<ChatMessage>
+        messages: List<ChatMessage>,
+        temperature: Float? = null,
+        onTemperatureRejected: () -> Unit = {}
     ): Flow<String> = flow {
-        val bodyText = buildRequestBody(
-            provider = provider,
-            modelId = modelId,
-            messages = messages,
-            stream = settings.stream,
-            temperature = settings.temperature
-        )
-
-        client.preparePost(chatEndpoint(provider.baseUrl)) {
-            contentType(ContentType.Application.Json)
-            headers {
-                if (provider.apiKey.isNotBlank()) {
-                    append(HttpHeaders.Authorization, "Bearer ${provider.apiKey}")
+        if (com.miniichat.llm.LocalLlm.isLocalProvider(provider)) {
+            com.miniichat.llm.LocalLlm.chat(modelId, messages, temperature, settings).collect { emit(it) }
+            return@flow
+        }
+        var temp = temperature
+        while (true) {
+            val bodyText = buildRequestBody(
+                provider = provider,
+                modelId = modelId,
+                messages = messages,
+                stream = settings.stream,
+                temperature = temp
+            )
+            var retryWithoutTemperature = false
+            client.preparePost(chatEndpoint(provider.baseUrl)) {
+                contentType(ContentType.Application.Json)
+                headers {
+                    if (provider.apiKey.isNotBlank()) {
+                        append(HttpHeaders.Authorization, "Bearer ${provider.apiKey}")
+                    }
+                    append(HttpHeaders.Accept, if (settings.stream) "text/event-stream" else "application/json")
+                    for ((k, v) in provider.customHeaders) {
+                        if (k.isBlank()) continue
+                        append(k, v)
+                    }
                 }
-                append(HttpHeaders.Accept, if (settings.stream) "text/event-stream" else "application/json")
-                for ((k, v) in provider.customHeaders) {
-                    if (k.isBlank()) continue
-                    append(k, v)
+                setBody(bodyText)
+            }.execute { response ->
+                if (!response.status.isSuccess()) {
+                    val errBody = runCatching { response.bodyAsText() }.getOrDefault("")
+                    if (temp != null && ModelCaps.isTemperatureRejection(response.status.value, errBody)) {
+                        retryWithoutTemperature = true
+                        return@execute
+                    }
+                    throw RuntimeException("HTTP ${response.status.value}: ${errBody.take(500)}")
+                }
+                if (settings.stream) {
+                    val channel: ByteReadChannel = response.bodyAsChannel()
+                    while (true) {
+                        val line = channel.readUTF8Line() ?: break
+                        if (line.isEmpty()) continue
+                        if (!line.startsWith("data:")) continue
+                        val payload = line.removePrefix("data:").trim()
+                        if (payload == "[DONE]") break
+                        if (payload.isEmpty()) continue
+                        val chunk = runCatching {
+                            json.decodeFromString(ChatChunk.serializer(), payload)
+                        }.getOrNull() ?: continue
+                        val delta = chunk.choices.firstOrNull()?.delta?.content
+                        if (!delta.isNullOrEmpty()) emit(delta)
+                    }
+                } else {
+                    val text = response.bodyAsText()
+                    val parsed = runCatching {
+                        json.decodeFromString(ChatResponse.serializer(), text)
+                    }.getOrNull()
+                    val content = parsed?.choices?.firstOrNull()?.message?.content
+                    if (!content.isNullOrEmpty()) emit(content)
                 }
             }
-            setBody(bodyText)
-        }.execute { response ->
-            if (!response.status.isSuccess()) {
-                val errBody = runCatching { response.bodyAsText() }.getOrDefault("")
-                throw RuntimeException("HTTP ${response.status.value}: ${errBody.take(500)}")
-            }
-            if (settings.stream) {
-                val channel: ByteReadChannel = response.bodyAsChannel()
-                while (true) {
-                    val line = channel.readUTF8Line() ?: break
-                    if (line.isEmpty()) continue
-                    if (!line.startsWith("data:")) continue
-                    val payload = line.removePrefix("data:").trim()
-                    if (payload == "[DONE]") break
-                    if (payload.isEmpty()) continue
-                    val chunk = runCatching {
-                        json.decodeFromString(ChatChunk.serializer(), payload)
-                    }.getOrNull() ?: continue
-                    val delta = chunk.choices.firstOrNull()?.delta?.content
-                    if (!delta.isNullOrEmpty()) emit(delta)
-                }
-            } else {
-                val text = response.bodyAsText()
-                val parsed = runCatching {
-                    json.decodeFromString(ChatResponse.serializer(), text)
-                }.getOrNull()
-                val content = parsed?.choices?.firstOrNull()?.message?.content
-                if (!content.isNullOrEmpty()) emit(content)
-            }
+            if (!retryWithoutTemperature) break
+            temp = null
+            onTemperatureRejected()
         }
     }
 }

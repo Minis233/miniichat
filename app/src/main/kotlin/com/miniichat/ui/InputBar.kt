@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Spellcheck
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -86,9 +87,21 @@ fun InputBar(
     hasSpeechModel: Boolean = false,
     onRecordingFinished: (FinishedRecording, Boolean) -> Unit = { _, _ -> },
     onImportAudio: (Uri) -> Unit = {},
-    onTranscribe: (Attachment) -> Unit = {}
+    onTranscribe: (Attachment) -> Unit = {},
+    /** Placeholder text (depends on the selected document template). */
+    placeholder: String? = null,
+    /** User vocabulary terms that can be inserted from the + menu. */
+    vocabulary: List<String> = emptyList()
 ) {
     val focus = LocalFocusManager.current
+    var termPickerOpen by remember { mutableStateOf(false) }
+    if (termPickerOpen) {
+        TermPickerDialog(vocabulary, onDismiss = { termPickerOpen = false }) { term ->
+            termPickerOpen = false
+            val sep = if (value.isEmpty() || value.endsWith(" ") || value.endsWith("\n")) "" else " "
+            onValueChange(value + sep + term + " ")
+        }
+    }
     val ctx = LocalContext.current
     var attachMenuOpen by remember { mutableStateOf(false) }
     var showRecorder by remember { mutableStateOf(false) }
@@ -307,6 +320,14 @@ fun InputBar(
                             pickImage.launch("image/*")
                         }
                     )
+                    if (vocabulary.isNotEmpty()) DropdownMenuItem(
+                        text = { Text(stringResource(R.string.insert_term)) },
+                        leadingIcon = { Icon(Icons.Default.Spellcheck, null) },
+                        onClick = {
+                            attachMenuOpen = false
+                            termPickerOpen = true
+                        }
+                    )
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.attach_file)) },
                         leadingIcon = { Icon(Icons.Default.AttachFile, null) },
@@ -330,7 +351,7 @@ fun InputBar(
             ) {
                 if (value.isEmpty()) {
                     Text(
-                        stringResource(R.string.hint_input),
+                        placeholder ?: stringResource(R.string.hint_input),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodyLarge
                     )
@@ -454,4 +475,28 @@ private fun AttachmentChip(att: Attachment, onRemove: () -> Unit) {
             )
         }
     }
+}
+
+@Composable
+private fun TermPickerDialog(terms: List<String>, onDismiss: () -> Unit, onPick: (String) -> Unit) {
+    var q by remember { mutableStateOf("") }
+    val shown = remember(terms, q) { terms.filter { q.isBlank() || it.contains(q, ignoreCase = true) }.take(200) }
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.insert_term)) },
+        text = {
+            Column {
+                androidx.compose.material3.OutlinedTextField(q, { q = it }, singleLine = true,
+                    label = { Text(stringResource(R.string.search)) }, modifier = Modifier.fillMaxWidth())
+                androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 320.dp)) {
+                    items(shown) { t ->
+                        Text(t, modifier = Modifier.fillMaxWidth().clickable { onPick(t) }.padding(vertical = 10.dp, horizontal = 4.dp),
+                            style = MaterialTheme.typography.bodyLarge)
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { androidx.compose.material3.TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } }
+    )
 }

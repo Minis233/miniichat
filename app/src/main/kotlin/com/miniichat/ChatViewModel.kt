@@ -93,6 +93,28 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     val conversations: StateFlow<List<Conversation>> = store.conversationsFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+    // ── document templates, vocabulary, on-device models ──
+    val templateStore = com.miniichat.data.TemplateStore(app)
+    val templates: StateFlow<List<com.miniichat.data.DocTemplate>> = templateStore.templatesFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, com.miniichat.data.DocTemplates.defaults())
+
+    val vocabStore = com.miniichat.data.VocabStore.get(app)
+    val vocabulary: StateFlow<List<com.miniichat.dictation.VocabEntry>> = vocabStore.entries
+
+    init { com.miniichat.llm.LocalLlm.init(app) }
+    /** GGUF language models in filesDir/llm. */
+    val localModelManager = WhisperModelManager(app, "llm", ".gguf")
+
+    /** Configured providers plus the virtual "On-device" provider when local models are installed. */
+    val allProviders: StateFlow<List<ProviderConfig>> = combine(providers, localModelManager.installed) { list, local ->
+        if (local.isEmpty() || !com.miniichat.llm.LlamaLib.cpuSupported) list
+        else list + com.miniichat.llm.LocalLlm.virtualProvider(local)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    /** What the running request is doing: null, "organizing" (step 1 of 2) or "writing". */
+    private val _streamPhase = MutableStateFlow<String?>(null)
+    val streamPhase: StateFlow<String?> = _streamPhase.asStateFlow()
+
     /** In-memory overlay for the message currently being streamed.
      *  Avoids a DataStore write on every token while keeping the UI live. */
     private val _streamingOverlay = MutableStateFlow<Pair<String, String>?>(null)
@@ -365,8 +387,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     fun acceptReply(messageId: String) = saveMessageToWiki(messageId, archive = true)
 
     /**
-     * ✗ Reject: delete this answer (and anything after it) and regenerate from the prompt
-     * that produced it, optionally with reviewer feedback.
+     * ✗ Discard: delete this answer (and anything after it). The prompt stays in the chat and is
+     * NOT sent again automatically: the user decides with "Send again" or "Edit prompt".
+     * With [feedback] (the user typed what to change and confirmed) it is regenerated with it.
      */
     fun rejectReply(messageId: String, feedback: String? = null) {
         if (_isStreaming.value) return
@@ -378,8 +401,47 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             val userIdx = conv.messages.subList(0, idx).indexOfLast { it.role == "user" }
             if (userIdx < 0) return@launch
             val prompt = conv.messages[userIdx]
-            store.upsert(conv.copy(messages = conv.messages.subList(0, userIdx), updatedAt = System.currentTimeMillis()))
-            sendMessage(prompt.content, prompt.attachments, feedback)
+            if (feedback.isNullOrBlank()) {
+                store.upsert(conv.copy(messages = conv.messages.subList(0, idx), updatedAt = System.currentTimeMillis()))
+                _toast.value = "Answer discarded"
+            } else {
+                store.upsert(conv.copy(messages = conv.messages.subList(0, userIdx), updatedAt = System.currentTimeMillis()))
+                sendMessage(prompt.content, prompt.attachments, feedback, previous = prompt)
+            }
+        }
+    }
+
+    /** The chat ends with a prompt that has no answer (discarded / stopped / failed). */
+    private suspend fun trailingPrompt(): Pair<Conversation, Message>? {
+        val convId = _activeId.value ?: return null
+        val conv = store.snapshot().firstOrNull { it.id == convId } ?: return null
+        val msgs = conv.messages.dropLastWhile { it.role == "assistant" && it.content.isBlank() }
+        val last = msgs.lastOrNull()?.takeIf { it.role == "user" } ?: return null
+        return conv to last
+    }
+
+    /** "Send again": explicitly re-send the unanswered prompt. */
+    fun resendLastPrompt() {
+        if (_isStreaming.value) return
+        viewModelScope.launch {
+            val (conv, prompt) = trailingPrompt() ?: return@launch
+            store.upsert(conv.copy(messages = conv.messages.takeWhile { it.id != prompt.id }, updatedAt = System.currentTimeMillis()))
+            sendMessage(prompt.content, prompt.attachments, previous = prompt)
+        }
+    }
+
+    /** "Edit prompt": move the unanswered prompt back into the input box. */
+    fun editLastPrompt() {
+        if (_isStreaming.value) return
+        viewModelScope.launch {
+            val (conv, prompt) = trailingPrompt() ?: return@launch
+            store.upsert(conv.copy(messages = conv.messages.takeWhile { it.id != prompt.id }, updatedAt = System.currentTimeMillis()))
+            updateDraft { d ->
+                d.copy(
+                    text = listOf(prompt.content, d.text).filter { it.isNotBlank() }.joinToString("\n\n"),
+                    attachments = (prompt.attachments + d.attachments).distinctBy { it.uri }
+                )
+            }
         }
     }
 
@@ -459,11 +521,14 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val idx = wikiIndex.value
                 val reply = client.complete(
-                    target.first, settings.value.copy(temperature = 0.2f), target.second,
+                    target.first, settings.value, target.second,
                     listOf(
                         ChatMessage("system", WikiLinker.SYSTEM_PROMPT),
                         ChatMessage("user", WikiLinker.userPrompt(note, idx, wikiFolders.value))
-                    )
+                    ),
+                    temperature = com.miniichat.api.ModelCaps.effectiveTemperature(
+                        target.second, 0.2f, target.first.noTemperatureModels),
+                    onTemperatureRejected = { markNoTemperature(target.first, target.second) }
                 )
                 val result = WikiLinker.validate(WikiLinker.parse(reply), note, idx)
                 _aiLink.value = AiLinkState(noteId, loading = false, result = result)
@@ -497,7 +562,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     /** Provider + model for background LLM calls (same resolution as the chat). */
     private fun resolveLlm(): Pair<ProviderConfig, String>? {
         val assistant = activeAssistant()
-        val provider = assistant?.preferredProviderId?.let { id -> providers.value.firstOrNull { it.id == id } }
+        val provider = assistant?.preferredProviderId?.let { id -> allProviders.value.firstOrNull { it.id == id } }
             ?: activeProvider()
         val model = assistant?.preferredModel?.takeIf { it.isNotBlank() } ?: settings.value.activeModel
         if (provider == null || model.isBlank()) {
@@ -554,10 +619,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { store.rename(id, title) }
     }
 
+    /** Stop pressed: cancel the request. What was generated so far stays; nothing is re-sent. */
     fun stopStreaming() {
         streamingJob?.cancel()
-        streamingJob = null
-        _isStreaming.value = false
     }
 
     fun clearError() { _error.value = null }
@@ -565,7 +629,75 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     fun clearToast() { _toast.value = null }
 
     fun activeProvider(): ProviderConfig? =
-        providers.value.firstOrNull { it.id == settings.value.activeProviderId }
+        allProviders.value.firstOrNull { it.id == settings.value.activeProviderId }
+
+    // ───────────────────────── templates ─────────────────────────
+
+    /** Template of a chat; a chat that doesn't exist yet uses the current selection. */
+    fun templateFor(conv: Conversation?): com.miniichat.data.DocTemplate? {
+        val id = conv?.templateId ?: settings.value.activeTemplateId
+        return templates.value.firstOrNull { it.id == id }
+    }
+
+    /** Choose the document template for the current chat (and as default for new chats). */
+    fun selectTemplate(id: String) {
+        viewModelScope.launch {
+            settingsRepo.update { it.copy(activeTemplateId = id) }
+            val convId = _activeId.value ?: return@launch
+            if (store.snapshot().any { it.id == convId }) store.update(convId) { it.copy(templateId = id) }
+        }
+    }
+
+    /** Start a new chat that writes into [templateId]. */
+    fun newConversationWithTemplate(templateId: String) {
+        newConversation()
+        viewModelScope.launch { settingsRepo.update { it.copy(activeTemplateId = templateId) } }
+    }
+
+    fun upsertTemplate(t: com.miniichat.data.DocTemplate) { viewModelScope.launch { templateStore.upsert(t) } }
+    fun deleteTemplate(id: String) {
+        viewModelScope.launch {
+            templateStore.delete(id)
+            if (settings.value.activeTemplateId == id) settingsRepo.update { it.copy(activeTemplateId = "") }
+        }
+    }
+    fun resetTemplate(id: String) { viewModelScope.launch { templateStore.resetBuiltIn(id) } }
+
+    // ───────────────────────── vocabulary ─────────────────────────
+
+    fun upsertVocab(e: com.miniichat.dictation.VocabEntry) { viewModelScope.launch { vocabStore.upsert(e) } }
+    fun deleteVocab(id: String) { viewModelScope.launch { vocabStore.delete(id) } }
+    fun updateVocabVariant(entryId: String, v: com.miniichat.dictation.VocabVariant) {
+        viewModelScope.launch { vocabStore.updateVariant(entryId, v) }
+    }
+    fun deleteVocabVariant(entryId: String, variantId: String) {
+        viewModelScope.launch { vocabStore.deleteVariant(entryId, variantId) }
+    }
+    fun importVocab(text: String) {
+        viewModelScope.launch { _toast.value = "Added ${vocabStore.importLines(text)} terms" }
+    }
+
+    /**
+     * A reference recording of a term was made: transcribe it without glossary help and store
+     * what Whisper heard as a variant (that is the mis-recognition to repair later).
+     */
+    fun addRecordedVariant(entryId: String, language: String, wav: File, onDone: (String?) -> Unit = {}) {
+        viewModelScope.launch {
+            val heard = runCatching {
+                com.miniichat.whisper.TranscriptionManager.transcribeClip(wav, language)
+            }.getOrElse { e ->
+                _error.value = e.message ?: "Transcription failed"
+                ""
+            }.trim().trimEnd('.', '!', '?', ',').trim()
+            vocabStore.addVariant(entryId, com.miniichat.dictation.VocabVariant(
+                id = newId(), language = language, heardAs = heard, audioFile = wav.name))
+            onDone(heard.ifBlank { null })
+        }
+    }
+
+    // ───────────────────────── on-device models ─────────────────────────
+
+    fun unloadLocalModel() { viewModelScope.launch { com.miniichat.llm.LocalLlm.unload() } }
 
     fun activeAssistant(): Assistant? =
         assistants.value.firstOrNull { it.id == settings.value.activeAssistantId }
@@ -672,11 +804,36 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Remember that [model] of [provider] rejected a temperature: it is never sent again. */
+    private fun markNoTemperature(provider: ProviderConfig, model: String) {
+        if (com.miniichat.llm.LocalLlm.isLocalProvider(provider)) return
+        viewModelScope.launch {
+            val p = providerStore.snapshot().firstOrNull { it.id == provider.id } ?: return@launch
+            if (model !in p.noTemperatureModels) providerStore.upsert(p.copy(noTemperatureModels = p.noTemperatureModels + model))
+        }
+    }
+
+    /** Provider + model for the organising step ("local" engine falls back to the chat model). */
+    private fun organizeTarget(main: Pair<ProviderConfig, String>): Pair<ProviderConfig, String> {
+        val s = settings.value
+        if (s.organizeEngine != "local") return main
+        val installed = localModelManager.installed.value
+        val file = s.organizeLocalModel.takeIf { it in installed } ?: installed.firstOrNull()
+        if (file == null || !com.miniichat.llm.LlamaLib.cpuSupported) return main
+        return com.miniichat.llm.LocalLlm.virtualProvider(installed) to file
+    }
+
+    private fun firstContentLine(text: String): String =
+        text.lines().map { it.trim() }.firstOrNull { it.isNotEmpty() && !com.miniichat.dictation.TranscriptPreprocessor.RECORDING_LABEL.matches(it) }
+            .orEmpty()
+
     fun sendMessage(
         text: String,
         attachments: List<com.miniichat.data.Attachment> = emptyList(),
         /** Transient instruction for this request only (e.g. reviewer feedback after a rejection). */
-        extraInstruction: String? = null
+        extraInstruction: String? = null,
+        /** The message this one re-sends (keeps its cached "organised notes"). */
+        previous: Message? = null
     ) {
         // Reject re-entrant sends while a stream is in flight (debounce double-tap)
         if (_isStreaming.value || streamingJob?.isActive == true) return
@@ -688,7 +845,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
         // Resolve effective provider and model: assistant override > settings active
         val provider = assistant?.preferredProviderId
-            ?.let { id -> providers.value.firstOrNull { it.id == id } }
+            ?.let { id -> allProviders.value.firstOrNull { it.id == id } }
             ?: activeProvider()
         if (provider == null) {
             _error.value = "No provider configured."
@@ -701,16 +858,22 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             _error.value = "No model selected."
             return
         }
+        val isLocal = com.miniichat.llm.LocalLlm.isLocalProvider(provider)
 
-        if (provider.apiKey.isBlank()
+        if (!isLocal && provider.apiKey.isBlank()
             && !provider.baseUrl.contains("localhost")
             && !provider.baseUrl.contains("10.0.2.2")
+            && !provider.baseUrl.contains("127.0.0.1")
+            && !provider.baseUrl.startsWith("http://192.168.")
         ) {
             _error.value = "API key is empty for ${provider.name}."
             return
         }
 
-        val temperature = assistant?.temperature ?: current.temperature
+        // Temperature: assistant override, else the global value only if "Send temperature" is on,
+        // and never for models that don't accept it.
+        val requestedTemp = assistant?.temperature ?: current.temperature.takeIf { current.sendTemperature }
+        val temperature = com.miniichat.api.ModelCaps.effectiveTemperature(model, requestedTemp, provider.noTemperatureModels)
 
         val systemPromptRaw = assistant?.systemPrompt?.takeIf { it.isNotBlank() }
             ?: current.systemPrompt
@@ -721,27 +884,38 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             assistant = assistant?.name ?: ""
         )
 
-        val updatingNote = conversations.value.firstOrNull { it.id == _activeId.value }?.updatesNoteId
-            ?.let { wikiStore.get(it) }
-        val systemWithWiki = (if (current.wikiContextInChat)
+        val activeConv = conversations.value.firstOrNull { it.id == _activeId.value }
+        val updatingNote = activeConv?.updatesNoteId?.let { wikiStore.get(it) }
+        val template = templateFor(activeConv)
+        val vocab = vocabulary.value
+        val glossary = com.miniichat.dictation.Vocabulary.llmGlossary(vocab)
+        val systemBase = (if (current.wikiContextInChat)
             systemPrompt + WikiLinker.chatContext(wikiIndex.value, wikiFolders.value)
-        else systemPrompt) + (updatingNote?.let { com.miniichat.wiki.WikiMerge.updatePrompt(it) } ?: "")
+        else systemPrompt) +
+            (template?.let { com.miniichat.data.DocTemplates.prompt(it) } ?: "") +
+            glossary +
+            (updatingNote?.let { com.miniichat.wiki.WikiMerge.updatePrompt(it) } ?: "")
 
         viewModelScope.launch {
             val activeId = _activeId.value ?: newId().also { _activeId.value = it }
             val existing = store.snapshot().firstOrNull { it.id == activeId }
-            val baseTitle = trimmed.take(30).replace("\n", " ")
+            val baseTitle = firstContentLine(trimmed).take(30).ifBlank {
+                template?.let { "${it.icon} ${it.name}" } ?: "Recording"
+            }
 
             val userMsg = Message(
                 id = newId(),
                 role = "user",
                 content = trimmed,
-                attachments = attachments
+                attachments = attachments,
+                organized = previous?.organized,
+                organizedKey = previous?.organizedKey
             )
             val assistantId = newId()
             val assistantPlaceholder = Message(id = assistantId, role = "assistant", content = "")
 
-            val updated = (existing ?: Conversation(id = activeId, title = baseTitle, messages = emptyList()))
+            val updated = (existing ?: Conversation(id = activeId, title = baseTitle, messages = emptyList(),
+                    templateId = current.activeTemplateId.ifBlank { null }))
                 .let { conv ->
                     conv.copy(
                         title = if (conv.messages.isEmpty() && conv.updatesNoteId == null) baseTitle else conv.title,
@@ -751,51 +925,99 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 }
             store.upsert(updated)
 
-            val historyForApi = mutableListOf<ChatMessage>()
-            if (systemWithWiki.isNotBlank()) {
-                historyForApi.add(ChatMessage("system", systemWithWiki))
-            }
-            updated.messages
-                .filter { !(it.role == "assistant" && it.content.isEmpty()) }
-                .forEach { msg ->
-                    if (msg.role == "user" && msg.attachments.isNotEmpty()) {
-                        historyForApi.add(buildUserMessage(msg, current.sendAudioToModel))
-                    } else {
-                        historyForApi.add(ChatMessage(msg.role, msg.content))
-                    }
-                }
-            if (!extraInstruction.isNullOrBlank()) {
-                val i = historyForApi.indexOfLast { it.role == "user" }
-                if (i >= 0) {
-                    val m = historyForApi[i]
-                    val note = "\n\n[Revision request — the previous answer was rejected] " + extraInstruction.trim()
-                    historyForApi[i] = if (m.isMultipart()) {
-                        val parts = m.parts!!.toMutableList()
-                        val t = parts.indexOfFirst { it.type == "text" }
-                        if (t >= 0) parts[t] = parts[t].copy(text = (parts[t].text ?: "") + note)
-                        else parts.add(0, com.miniichat.api.ChatPart(type = "text", text = note.trim()))
-                        m.copy(content = m.content + note, parts = parts)
-                    } else m.copy(content = m.content + note)
-                }
-            }
-
             _isStreaming.value = true
             val builder = StringBuilder()
-
-            // Use settings.copy with assistant temperature override
-            val effectiveSettings = current.copy(temperature = temperature)
 
             streamingJob = launch {
                 var lastFlush = 0L
                 val flushIntervalMs = 250L
                 _streamingOverlay.value = assistantId to ""
                 try {
-                    client.chatStream(provider, effectiveSettings, model, historyForApi)
-                        .catch { e ->
-                            _error.value = e.message ?: "Request failed"
-                            val finalContent = if (builder.isEmpty()) "(error: ${e.message})" else builder.toString()
-                            appendAssistant(activeId, assistantId, finalContent)
+                    // ── dictation: local clean-up, analysis, optional "organise first" pass ──
+                    val pre = com.miniichat.dictation.TranscriptPreprocessor
+                    val cleanup = current.transcriptCleanup
+                    val filter: (String) -> String = { t -> if (cleanup) pre.clean(t, vocab).text else t }
+                    val cleaned = if (cleanup) pre.cleanMessage(userMsg.content, vocab)
+                                  else com.miniichat.dictation.TranscriptPreprocessor.Result(userMsg.content, com.miniichat.dictation.TranscriptPreprocessor.Stats(
+                                      words = if (pre.RECORDING_LABEL.containsMatchIn(userMsg.content)) pre.countWords(userMsg.content) else 0,
+                                      recordings = pre.RECORDING_LABEL.findAll(userMsg.content).count()))
+                    var stats = cleaned.stats
+                    // transcripts of attached recordings that are not in the text box
+                    userMsg.attachments.filter { it.type == "audio" && !it.transcript.isNullOrBlank() &&
+                            !userMsg.content.contains(it.transcript!!.take(60)) }
+                        .forEach { stats += (if (cleanup) pre.clean(it.transcript!!, vocab).stats
+                                             else com.miniichat.dictation.TranscriptPreprocessor.Stats(words = pre.countWords(it.transcript!!), recordings = 1)) }
+                    val hasDictation = stats.words > 0
+
+                    var lastUserText = cleaned.text
+                    if (hasDictation && pre.shouldOrganize(current.organizeMode, stats)) {
+                        val key = (cleaned.text + userMsg.attachments.joinToString { it.transcript.orEmpty() } +
+                            (template?.id ?: "")).hashCode().toString()
+                        val organized = userMsg.organized?.takeIf { userMsg.organizedKey == key } ?: run {
+                            _streamPhase.value = "organizing"
+                            val target = organizeTarget(provider to model)
+                            val input = buildUserMessage(userMsg, false, cleaned.text, filter).content
+                            val notes = client.complete(
+                                target.first, current, target.second,
+                                listOf(
+                                    ChatMessage("system", pre.organizeSystemPrompt(
+                                        template?.let { pre.templateSections(it.structure) }.orEmpty(), glossary)),
+                                    ChatMessage("user", input)
+                                ),
+                                temperature = com.miniichat.api.ModelCaps.effectiveTemperature(
+                                    target.second, 0.2f, target.first.noTemperatureModels),
+                                onTemperatureRejected = { markNoTemperature(target.first, target.second) }
+                            ).trim()
+                            if (notes.isNotEmpty()) {
+                                store.update(activeId) { c -> c.copy(messages = c.messages.map {
+                                    if (it.id == userMsg.id) it.copy(organized = notes, organizedKey = key) else it }) }
+                            }
+                            notes
                         }
+                        if (organized.isNotBlank()) {
+                            lastUserText = buildString {
+                                append("ORGANISED NOTES (prepared from the dictation below — use them as the main source):\n")
+                                append(organized)
+                                // small context windows: the notes alone must do
+                                if (!isLocal && cleaned.text.length < 16_000) {
+                                    append("\n\n---\nORIGINAL INPUT (for checking details only):\n").append(cleaned.text)
+                                }
+                            }
+                        }
+                    }
+                    _streamPhase.value = "writing"
+
+                    val historyForApi = mutableListOf<ChatMessage>()
+                    val system = systemBase + (if (hasDictation) pre.dictationGuidance(stats) else "")
+                    if (system.isNotBlank()) historyForApi.add(ChatMessage("system", system))
+                    updated.messages
+                        .filter { !(it.role == "assistant" && it.content.isEmpty()) }
+                        .forEach { msg ->
+                            val isLast = msg.id == userMsg.id
+                            if (msg.role == "user" && (msg.attachments.isNotEmpty() || isLast)) {
+                                historyForApi.add(buildUserMessage(msg, current.sendAudioToModel && !isLocal,
+                                    if (isLast) lastUserText else null, if (isLast) filter else { t -> t }))
+                            } else {
+                                historyForApi.add(ChatMessage(msg.role, msg.content))
+                            }
+                        }
+                    if (!extraInstruction.isNullOrBlank()) {
+                        val i = historyForApi.indexOfLast { it.role == "user" }
+                        if (i >= 0) {
+                            val m = historyForApi[i]
+                            val note = "\n\n[Revision request — the previous answer was rejected] " + extraInstruction.trim()
+                            historyForApi[i] = if (m.isMultipart()) {
+                                val parts = m.parts!!.toMutableList()
+                                val t = parts.indexOfFirst { it.type == "text" }
+                                if (t >= 0) parts[t] = parts[t].copy(text = (parts[t].text ?: "") + note)
+                                else parts.add(0, com.miniichat.api.ChatPart(type = "text", text = note.trim()))
+                                m.copy(content = m.content + note, parts = parts)
+                            } else m.copy(content = m.content + note)
+                        }
+                    }
+
+                    client.chatStream(provider, current, model, historyForApi, temperature,
+                            onTemperatureRejected = { markNoTemperature(provider, model) })
                         .collect { delta ->
                             builder.append(delta)
                             // 1) update in-memory overlay every token (no IO)
@@ -807,11 +1029,21 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                                 lastFlush = now
                             }
                         }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    // Stop pressed: keep what was generated, never re-send anything
+                    throw e
+                } catch (e: Exception) {
+                    if (kotlinx.coroutines.currentCoroutineContext()[Job]?.isActive != false) {
+                        _error.value = e.message ?: "Request failed"
+                        if (builder.isEmpty()) builder.append("(error: ${e.message})")
+                    }
                 } finally {
-                    if (builder.isNotEmpty()) {
-                        appendAssistant(activeId, assistantId, builder.toString())
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                        if (builder.isNotEmpty()) appendAssistant(activeId, assistantId, builder.toString())
+                        else removeMessage(activeId, assistantId)   // stopped before any output
                     }
                     _streamingOverlay.value = null
+                    _streamPhase.value = null
                     _isStreaming.value = false
                     streamingJob = null
                 }
@@ -819,15 +1051,27 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private suspend fun removeMessage(convId: String, msgId: String) {
+        store.update(convId) { c -> c.copy(messages = c.messages.filterNot { it.id == msgId }) }
+    }
+
     /**
      * Build an API message from a user message with attachments:
      * images → image_url parts, audio → transcript text (+ optional input_audio part),
      * other files → filename references.
+     * @param contentOverride text to send instead of [Message.content] (cleaned / organised)
+     * @param transcriptFilter clean-up applied to transcripts of attached recordings
      */
-    private fun buildUserMessage(msg: Message, sendAudio: Boolean): ChatMessage {
+    private fun buildUserMessage(
+        msg: Message,
+        sendAudio: Boolean,
+        contentOverride: String? = null,
+        transcriptFilter: (String) -> String = { it }
+    ): ChatMessage {
         val resolver = getApplication<Application>().contentResolver
         val parts = mutableListOf<com.miniichat.api.ChatPart>()
         val notes = mutableListOf<String>()
+        val content = contentOverride ?: msg.content
 
         for (att in msg.attachments) {
             when (att.type) {
@@ -851,7 +1095,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     // Only add the transcript if the user didn't already paste it into the message.
                     val t = att.transcript?.trim().orEmpty()
                     if (t.isNotEmpty() && !msg.content.contains(t.take(60))) {
-                        notes.add("[voice recording ${att.name}, $dur — transcript]:\n$t")
+                        notes.add("[voice recording ${att.name}, $dur — transcript]:\n${transcriptFilter(t)}")
                     } else {
                         notes.add("[voice recording ${att.name}, $dur]")
                     }
@@ -873,7 +1117,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
-        val text = listOf(msg.content, notes.joinToString("\n\n"))
+        val text = listOf(content, notes.joinToString("\n\n"))
             .filter { it.isNotBlank() }
             .joinToString("\n\n")
         if (parts.isEmpty()) return ChatMessage(msg.role, text)
@@ -901,7 +1145,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             // drop the user message too: sendMessage() appends it again (avoids duplicated prompts)
             val trimmed = msgs.subList(0, lastUserIdx)
             store.upsert(conv.copy(messages = trimmed, updatedAt = System.currentTimeMillis()))
-            sendMessage(lastUser.content, lastUser.attachments)
+            sendMessage(lastUser.content, lastUser.attachments, previous = lastUser)
         }
     }
 
@@ -917,7 +1161,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             if (target.role != "user") return@launch
             val trimmed = msgs.subList(0, idx)
             store.upsert(conv.copy(messages = trimmed, updatedAt = System.currentTimeMillis()))
-            sendMessage(target.content, target.attachments)
+            sendMessage(target.content, target.attachments, previous = target)
         }
     }
 

@@ -14,8 +14,8 @@ android {
         applicationId = "com.miniichat.lab"
         minSdk = 26
         targetSdk = 34
-        versionCode = 21
-        versionName = "1.8.1-lab"
+        versionCode = 22
+        versionName = "1.9.0-lab"
         vectorDrawables { useSupportLibrary = true }
         // commit of this build (CI) — written to the engine log to match crash backtraces with symbols
         resValue("string", "build_sha", (System.getenv("GITHUB_SHA") ?: "local").take(7))
@@ -160,8 +160,12 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.security:security-crypto:1.0.0")
     implementation(project(":whisper-opt"))
+    // on-device language models (llama.cpp, arm64 only)
+    implementation(project(":llm-local"))
     // GPU (OpenCL) engine disabled — hangs the Adreno 740 during transcription (see WhisperLib.GPU_FEATURE_ENABLED)
     // implementation(project(":whisper-gpu"))
+
+    testImplementation("junit:junit:4.13.2")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")

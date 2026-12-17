@@ -30,6 +30,7 @@ class MainActivity : ComponentActivity() {
         val locale = when (lang) {
             "zh" -> Locale.SIMPLIFIED_CHINESE
             "en" -> Locale.ENGLISH
+            "de" -> Locale.GERMAN
             else -> Locale.getDefault()
         }
         Locale.setDefault(locale)

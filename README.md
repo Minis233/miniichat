@@ -31,6 +31,25 @@
 - **Export** — sortable/filterable checkbox list → ZIP (Obsidian vault layout), Markdown share, or API targets
   (generic webhook today; pluggable [Export API](docs/EXPORT_API.md) for further tools).
 
+### New in 1.9.0
+
+- **Document templates** — pick the target document per chat (chip in the top bar or step 1 of a new chat):
+  *Project status* 📊, *Meeting preparation* 🗓️, *Meeting minutes* 📝, *Experiment summary* 🧪, or a free answer.
+  Edit, add or reset templates in Settings → Documents → Templates. The model has to fill the template's sections.
+- **Temperature only when wanted** — off by default (Settings → AI models). Reasoning models that reject it
+  (o1/o3/o4, gpt-5, …) never get it; if a provider rejects it anyway, the request is retried without and the model is remembered.
+- **Cancel no longer resends** — *Stop* only stops; *Discard* only deletes the answer. *Send again* / *Edit prompt*
+  appear under an unanswered prompt, *Revise…* regenerates with your feedback.
+- **Chaotic dictation** — transcripts are cleaned locally (fillers, whisper artefacts, repetition loops,
+  vocabulary corrections). Long or messy recordings are first sorted into organised notes (by the chat model or an
+  on-device model) before the document is written; the prompt adapts to what was detected.
+  Settings → Dictation → *Organise before writing* (Off / Auto / Always).
+- **Vocabulary** — list of your common terms (Settings → Documents → Vocabulary). Record or type how each term is
+  heard in several languages; the list feeds whisper's prompt, corrects transcripts and can be inserted from the `+` menu.
+- **On-device models** — `:llm-local` module with llama.cpp (`b13438`, arm64 only). Download a small GGUF model
+  (Qwen 2.5 0.5–3B, Gemma 3 1B/4B, Llama 3.2 3B, Qwen3 4B) or import one, then choose *On-device* in the model picker.
+  Download URLs point to Hugging Face and were not verified from the build environment.
+
 ### Typical workflow
 
 1. Settings → Providers: add your LLM (a vision-capable model if you send photos).

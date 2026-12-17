@@ -28,6 +28,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -49,6 +52,9 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.draw.rotate
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -113,7 +119,16 @@ fun ChatScreen(
     onAccept: (String) -> Unit = {},
     onReject: (String, String?) -> Unit = { _, _ -> },
     savedMessageIds: Set<String> = emptySet(),
-    onOpenSavedNote: (String) -> Unit = {}
+    onOpenSavedNote: (String) -> Unit = {},
+    template: com.miniichat.data.DocTemplate? = null,
+    templates: List<com.miniichat.data.DocTemplate> = emptyList(),
+    onPickTemplate: () -> Unit = {},
+    onChooseTemplate: (String) -> Unit = {},
+    streamPhase: String? = null,
+    onResendPrompt: () -> Unit = {},
+    onEditPrompt: () -> Unit = {},
+    onOpenSpeechSettings: () -> Unit = {},
+    vocabTerms: List<String> = emptyList()
 ) {
     // Text lives in the ViewModel draft (persisted); a local mirror keeps typing smooth.
     var input by remember(draftKey) { mutableStateOf(draft.text) }
@@ -147,8 +162,12 @@ fun ChatScreen(
         ChatTopBar(
             title = conversation?.title?.takeIf { it.isNotBlank() }
                 ?: stringResource(R.string.app_name),
-            modelLabel = settings.activeModel.ifBlank { "Select model" },
+            modelLabel = if (activeProvider != null && com.miniichat.llm.LocalLlm.isLocalProvider(activeProvider))
+                com.miniichat.llm.LocalModels.label(settings.activeModel)
+                else settings.activeModel.ifBlank { stringResource(R.string.select_model) },
             providerLabel = activeProvider?.name,
+            templateLabel = template?.let { "${it.icon} ${it.name}" } ?: "💬 ${stringResource(R.string.template_none)}",
+            onPickTemplate = onPickTemplate,
             onMenu = onMenu,
             onPickModel = onPickModel,
             onNew = onNew,
@@ -157,9 +176,13 @@ fun ChatScreen(
 
         if (messages.isEmpty()) {
             EmptyState(
-                onPick = { onSend(it, emptyList()) },
+                templates = templates,
+                selectedTemplateId = template?.id ?: "",
+                onChooseTemplate = onChooseTemplate,
                 onOpenSettings = onOpenSettings,
+                onOpenSpeechSettings = onOpenSpeechSettings,
                 showSettingsHint = activeProvider == null,
+                showSpeechHint = !hasSpeechModel,
                 modifier = Modifier.weight(1f)
             )
         } else {
@@ -181,6 +204,7 @@ fun ChatScreen(
                         else settings.activeModel.ifBlank { activeProvider?.name ?: "Assistant" },
                         isLastAssistant = msg.id == messages.lastOrNull()?.id && msg.role == "assistant",
                         isStreaming = isStreaming,
+                        streamPhase = streamPhase,
                         editing = editingMessageId == msg.id,
                         editingDraft = if (editingMessageId == msg.id) editingDraft else "",
                         onEditingDraftChange = { editingDraft = it },
@@ -206,7 +230,16 @@ fun ChatScreen(
             }
         }
 
-        // ── decision bar: accept the generated Markdown into the wiki, or reject & regenerate ──
+        // ── prompt without answer (discarded, stopped, failed): the user decides whether to send again ──
+        val lastMsg = messages.lastOrNull()
+        AnimatedVisibility(
+            visible = !isStreaming && lastMsg != null && lastMsg.role == "user",
+            enter = fadeIn(), exit = fadeOut()
+        ) {
+            PendingPromptBar(onResend = onResendPrompt, onEdit = onEditPrompt)
+        }
+
+        // ── decision bar: save the generated Markdown into the wiki, or discard it ──
         val last = messages.lastOrNull()
         AnimatedVisibility(
             visible = last != null && last.role == "assistant" && !isStreaming && last.content.isNotEmpty(),
@@ -223,7 +256,7 @@ fun ChatScreen(
         }
         feedbackFor?.let { id ->
             TextPromptDialog(
-                title = stringResource(R.string.decision_reject_feedback),
+                title = stringResource(R.string.decision_revise),
                 label = stringResource(R.string.decision_feedback_hint),
                 initial = "",
                 onDismiss = { feedbackFor = null }
@@ -251,8 +284,28 @@ fun ChatScreen(
             hasSpeechModel = hasSpeechModel,
             onRecordingFinished = onRecordingFinished,
             onImportAudio = onImportAudio,
-            onTranscribe = onTranscribe
+            onTranscribe = onTranscribe,
+            placeholder = template?.let { stringResource(R.string.hint_input_template, it.name) },
+            vocabulary = vocabTerms
         )
+    }
+}
+
+@Composable
+private fun PendingPromptBar(onResend: () -> Unit, onEdit: () -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(stringResource(R.string.pending_no_answer), style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(4.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            DecisionChip(Icons.Default.Refresh, stringResource(R.string.pending_send_again),
+                MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.onPrimary, onResend)
+            DecisionChip(Icons.Default.Edit, stringResource(R.string.pending_edit),
+                Color.Transparent, MaterialTheme.colorScheme.onSurface, onEdit, outlined = true)
+        }
     }
 }
 
@@ -261,6 +314,8 @@ private fun ChatTopBar(
     title: String,
     modelLabel: String,
     providerLabel: String?,
+    templateLabel: String,
+    onPickTemplate: () -> Unit,
     onMenu: () -> Unit,
     onPickModel: () -> Unit,
     onNew: () -> Unit,
@@ -290,23 +345,34 @@ private fun ChatTopBar(
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1, overflow = TextOverflow.Ellipsis
             )
-            IconButton(onClick = onOpenWiki) {
-                Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = "wiki",
-                    tint = MaterialTheme.colorScheme.onSurface)
-            }
-            IconButton(onClick = onNew) {
-                Icon(Icons.Default.Edit, contentDescription = "new chat",
-                    tint = MaterialTheme.colorScheme.onSurface)
-            }
+            TopAction(Icons.AutoMirrored.Filled.MenuBook, stringResource(R.string.wiki), onOpenWiki)
+            TopAction(Icons.Default.Add, stringResource(R.string.new_chat_short), onNew)
         }
-        // Row 2: small model chip aligned right
+        // Row 2: what is created (template) · which model writes it
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.End
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .clip(RoundedCornerShape(50))
+                    .background(MaterialTheme.colorScheme.primaryContainer)
+                    .clickable(onClick = onPickTemplate)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(templateLabel, color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.width(4.dp))
+                Icon(Icons.Default.ExpandMore, contentDescription = null, modifier = Modifier.size(14.dp),
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer)
+            }
+            Spacer(Modifier.width(8.dp))
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(50))
@@ -324,6 +390,8 @@ private fun ChatTopBar(
                     Spacer(Modifier.width(6.dp))
                     Text(
                         modelLabel,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 150.dp),
                         color = MaterialTheme.colorScheme.onSurface,
                         style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp,
                             fontWeight = FontWeight.Medium)
@@ -361,6 +429,7 @@ private fun MessageItem(
     senderLabel: String,
     isLastAssistant: Boolean,
     isStreaming: Boolean,
+    streamPhase: String? = null,
     editing: Boolean = false,
     editingDraft: String = "",
     onEditingDraftChange: (String) -> Unit = {},
@@ -392,6 +461,7 @@ private fun MessageItem(
             senderLabel = senderLabel,
             isLastAssistant = isLastAssistant,
             isStreaming = isStreaming,
+            streamPhase = streamPhase,
             onDelete = onDelete,
             markdownActions = markdownActions,
             onSaveToWiki = onSaveToWiki
@@ -592,6 +662,7 @@ private fun AssistantRow(
     senderLabel: String,
     isLastAssistant: Boolean,
     isStreaming: Boolean,
+    streamPhase: String? = null,
     onDelete: () -> Unit,
     markdownActions: MarkdownActions = MarkdownActions(),
     onSaveToWiki: () -> Unit = {}
@@ -614,7 +685,15 @@ private fun AssistantRow(
         }
         Spacer(Modifier.height(8.dp))
         if (message.content.isEmpty() && isLastAssistant && isStreaming) {
-            TypingDots()
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TypingDots()
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    stringResource(if (streamPhase == "organizing") R.string.phase_organizing else R.string.phase_writing),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         } else {
             Box {
                 Box(
@@ -756,88 +835,105 @@ private fun TypingDots() {
 }
 
 @Composable
+private fun TopAction(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, onClick: () -> Unit) {
+    Column(
+        modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(icon, contentDescription = label, tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(22.dp))
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/**
+ * Start screen of a new chat: pick what to create, then how to give input. Setup problems
+ * (no provider, no speech model) are shown first, with a direct link.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun EmptyState(
-    onPick: (String) -> Unit,
+    templates: List<com.miniichat.data.DocTemplate>,
+    selectedTemplateId: String,
+    onChooseTemplate: (String) -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenSpeechSettings: () -> Unit,
     showSettingsHint: Boolean,
+    showSpeechHint: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val examples = listOf(
-        stringResource(R.string.example_prompt_1),
-        stringResource(R.string.example_prompt_2),
-        stringResource(R.string.example_prompt_3),
-        stringResource(R.string.example_prompt_4)
-    )
     Column(
-        modifier = modifier.fillMaxWidth().padding(horizontal = 24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
+        modifier = modifier.fillMaxWidth()
+            .verticalScroll(androidx.compose.foundation.rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Box(
-            modifier = Modifier
-                .size(72.dp)
-                .clip(RoundedCornerShape(20.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant),
-            contentAlignment = Alignment.Center
+        if (showSettingsHint) SetupHint(stringResource(R.string.error_no_provider), Icons.Default.Settings, onOpenSettings)
+        if (showSpeechHint) SetupHint(stringResource(R.string.setup_speech_model), Icons.Default.Mic, onOpenSpeechSettings)
+
+        Text(stringResource(R.string.start_step1), style = MaterialTheme.typography.titleMedium)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("M", color = MaterialTheme.colorScheme.onSurface,
-                fontSize = 30.sp, fontWeight = FontWeight.Bold)
-        }
-        Spacer(Modifier.height(18.dp))
-        Text(stringResource(R.string.empty_title), style = MaterialTheme.typography.titleLarge)
-        Spacer(Modifier.height(6.dp))
-        Text(
-            stringResource(R.string.empty_subtitle),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        if (showSettingsHint) {
-            Spacer(Modifier.height(20.dp))
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(MaterialTheme.colorScheme.primaryContainer)
-                    .clickable(onClick = onOpenSettings)
-                    .padding(horizontal = 14.dp, vertical = 10.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        Icons.Default.Settings, contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        stringResource(R.string.error_no_provider),
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                }
-            }
-        }
-        Spacer(Modifier.height(28.dp))
-        Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            examples.forEach { example ->
-                Box(
+            val options = templates.map { Triple(it.id, it.icon, it.name) } +
+                Triple("", "💬", stringResource(R.string.template_none))
+            options.forEach { (id, icon, name) ->
+                val selected = id == selectedTemplateId
+                Row(
                     modifier = Modifier
-                        .fillMaxWidth()
                         .clip(RoundedCornerShape(14.dp))
-                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp))
-                        .clickable { onPick(example) }
-                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                        .background(if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface)
+                        .border(1.dp, if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                            RoundedCornerShape(14.dp))
+                        .clickable { onChooseTemplate(id) }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            Icons.Outlined.ChatBubbleOutline, contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Text(example, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                    }
+                    Text(icon, fontSize = 18.sp)
+                    Spacer(Modifier.width(8.dp))
+                    Text(name, style = MaterialTheme.typography.bodyMedium,
+                        color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface)
                 }
             }
         }
+        templates.firstOrNull { it.id == selectedTemplateId }?.let {
+            Text(it.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Spacer(Modifier.height(6.dp))
+        StepLine("2", stringResource(R.string.start_step2), Icons.Default.Mic)
+        StepLine("3", stringResource(R.string.start_step3), Icons.Default.Check)
+    }
+}
+
+@Composable
+private fun StepLine(n: String, text: String, icon: androidx.compose.ui.graphics.vector.ImageVector) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(24.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceVariant),
+            contentAlignment = Alignment.Center) {
+            Text(n, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.width(10.dp))
+        Text(text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+        Icon(icon, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+    }
+}
+
+@Composable
+private fun SetupHint(text: String, icon: androidx.compose.ui.graphics.vector.ImageVector, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+            .background(MaterialTheme.colorScheme.errorContainer)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, null, tint = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(10.dp))
+        Text(text, color = MaterialTheme.colorScheme.onErrorContainer, style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.weight(1f))
+        Icon(Icons.Default.ExpandMore, null, tint = MaterialTheme.colorScheme.onErrorContainer,
+            modifier = Modifier.size(16.dp).rotate(-90f))
     }
 }
 
@@ -888,17 +984,10 @@ private fun DecisionBar(
         } else {
             DecisionChip(Icons.Default.Check, stringResource(R.string.decision_accept),
                 MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.onPrimary, onAccept)
+            DecisionChip(Icons.Default.Edit, stringResource(R.string.decision_revise),
+                Color.Transparent, MaterialTheme.colorScheme.onSurface, onRejectWithFeedback, outlined = true)
             DecisionChip(Icons.Default.Close, stringResource(R.string.decision_reject),
                 MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer, onReject)
-            Box(
-                modifier = Modifier.size(36.dp).clip(CircleShape)
-                    .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
-                    .clickable(onClick = onRejectWithFeedback),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Default.Edit, contentDescription = stringResource(R.string.decision_reject_feedback),
-                    modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
         }
     }
 }

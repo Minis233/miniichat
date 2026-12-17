@@ -39,7 +39,26 @@ data class AppSettings(
     val wikiSaveImages: Boolean = true,       // copy photos of the prompt into the note
     val wikiSaveTranscript: Boolean = false,  // keep the raw transcript as a collapsed callout
     val wikiSaveAudio: Boolean = true,        // copy recordings into the note (## Recordings, playable)
-    val whisperFastShort: Boolean = true      // shorter encoder window for short recordings
+    val whisperFastShort: Boolean = true,     // shorter encoder window for short recordings
+    // --- Request parameters ---
+    /** Send the global temperature at all. Off = model default (some models reject the field). */
+    val sendTemperature: Boolean = false,
+    // --- Documents ---
+    /** Template new chats write into ("" = free answer). */
+    val activeTemplateId: String = "",
+    // --- Dictation pre-processing (chaotic recordings) ---
+    /** Local clean-up of transcripts: fillers, ASR artefacts, vocabulary corrections. */
+    val transcriptCleanup: Boolean = true,
+    /** Two-step processing: "off" | "auto" | "always" (organise the dictation first, then write). */
+    val organizeMode: String = "auto",
+    /** Who runs the organising step: "main" (chat model) | "local" (on-device model). */
+    val organizeEngine: String = "main",
+    /** On-device model file used for the organising step when [organizeEngine] is "local". */
+    val organizeLocalModel: String = "",
+    // --- On-device LLM ---
+    val localContextSize: Int = 4096,
+    val localThreads: Int = 0,
+    val localMaxTokens: Int = 1536
 )
 
 class SettingsRepository(private val context: Context) {
@@ -67,6 +86,15 @@ class SettingsRepository(private val context: Context) {
         val WIKI_TRANSCRIPT = booleanPreferencesKey("wiki_save_transcript")
         val WIKI_AUDIO = booleanPreferencesKey("wiki_save_audio")
         val W_FAST_SHORT = booleanPreferencesKey("whisper_fast_short")
+        val SEND_TEMP = booleanPreferencesKey("send_temperature")
+        val TEMPLATE = stringPreferencesKey("active_template_id")
+        val TX_CLEANUP = booleanPreferencesKey("transcript_cleanup")
+        val ORG_MODE = stringPreferencesKey("organize_mode")
+        val ORG_ENGINE = stringPreferencesKey("organize_engine")
+        val ORG_LOCAL = stringPreferencesKey("organize_local_model")
+        val L_CTX = intPreferencesKey("local_ctx")
+        val L_THREADS = intPreferencesKey("local_threads")
+        val L_MAXTOK = intPreferencesKey("local_max_tokens")
     }
 
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { p -> read(p) }
@@ -94,7 +122,16 @@ class SettingsRepository(private val context: Context) {
         wikiSaveImages = p[Keys.WIKI_IMAGES] ?: true,
         wikiSaveTranscript = p[Keys.WIKI_TRANSCRIPT] ?: false,
         wikiSaveAudio = p[Keys.WIKI_AUDIO] ?: true,
-        whisperFastShort = p[Keys.W_FAST_SHORT] ?: true
+        whisperFastShort = p[Keys.W_FAST_SHORT] ?: true,
+        sendTemperature = p[Keys.SEND_TEMP] ?: false,
+        activeTemplateId = p[Keys.TEMPLATE] ?: "",
+        transcriptCleanup = p[Keys.TX_CLEANUP] ?: true,
+        organizeMode = p[Keys.ORG_MODE] ?: "auto",
+        organizeEngine = p[Keys.ORG_ENGINE] ?: "main",
+        organizeLocalModel = p[Keys.ORG_LOCAL] ?: "",
+        localContextSize = p[Keys.L_CTX] ?: 4096,
+        localThreads = p[Keys.L_THREADS] ?: 0,
+        localMaxTokens = p[Keys.L_MAXTOK] ?: 1536
     )
 
     suspend fun update(transform: (AppSettings) -> AppSettings) {
@@ -123,6 +160,15 @@ class SettingsRepository(private val context: Context) {
             p[Keys.WIKI_TRANSCRIPT] = next.wikiSaveTranscript
             p[Keys.WIKI_AUDIO] = next.wikiSaveAudio
             p[Keys.W_FAST_SHORT] = next.whisperFastShort
+            p[Keys.SEND_TEMP] = next.sendTemperature
+            p[Keys.TEMPLATE] = next.activeTemplateId
+            p[Keys.TX_CLEANUP] = next.transcriptCleanup
+            p[Keys.ORG_MODE] = next.organizeMode
+            p[Keys.ORG_ENGINE] = next.organizeEngine
+            p[Keys.ORG_LOCAL] = next.organizeLocalModel
+            p[Keys.L_CTX] = next.localContextSize
+            p[Keys.L_THREADS] = next.localThreads
+            p[Keys.L_MAXTOK] = next.localMaxTokens
         }
     }
 }

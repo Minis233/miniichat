@@ -11,6 +11,8 @@ data class ProviderConfig(
     val models: List<String> = emptyList(),
     val customHeaders: Map<String, String> = emptyMap(),
     val extraBody: Map<String, String> = emptyMap(),
+    /** Models that answered HTTP 400 to a temperature: never send it to them again. */
+    val noTemperatureModels: List<String> = emptyList(),
     val createdAt: Long = System.currentTimeMillis()
 )
 

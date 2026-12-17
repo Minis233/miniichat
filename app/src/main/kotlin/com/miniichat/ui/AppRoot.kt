@@ -30,7 +30,8 @@ import com.miniichat.R
 import com.miniichat.data.ProviderConfig
 import kotlinx.coroutines.launch
 
-private enum class Screen { Chat, Settings, Providers, ProviderEdit, Assistants, Speech, Wiki, Note, Export, ExportTargets }
+private enum class Screen { Chat, Settings, Providers, ProviderEdit, Assistants, Speech, Wiki, Note, Export, ExportTargets,
+    Templates, Vocabulary, LocalModels }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -62,6 +63,10 @@ fun AppRoot(vm: ChatViewModel) {
     androidx.activity.compose.BackHandler(enabled = screen == Screen.Speech) {
         screen = Screen.Settings
     }
+    var showTemplatePicker by rememberSaveable { mutableStateOf(false) }
+    var settingsReturn by rememberSaveable { mutableStateOf(Screen.Settings) }
+    androidx.activity.compose.BackHandler(enabled = screen == Screen.Templates || screen == Screen.Vocabulary ||
+        screen == Screen.LocalModels) { screen = settingsReturn }
 
     // ── wiki navigation state ──
     var noteId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -133,7 +138,15 @@ fun AppRoot(vm: ChatViewModel) {
     }
 
     val activeConv = conversations.firstOrNull { it.id == activeId }
-    val activeProvider = providers.firstOrNull { it.id == settings.activeProviderId }
+    val templates by vm.templates.collectAsState()
+    val vocabulary by vm.vocabulary.collectAsState()
+    val allProviders by vm.allProviders.collectAsState()
+    val streamPhase by vm.streamPhase.collectAsState()
+    val localModels by vm.localModelManager.installed.collectAsState()
+    val activeTemplateId = activeConv?.templateId ?: settings.activeTemplateId
+    val activeTemplate = templates.firstOrNull { it.id == activeTemplateId }
+    fun openSub(target: Screen, from: Screen) { settingsReturn = from; screen = target }
+    val activeProvider = allProviders.firstOrNull { it.id == settings.activeProviderId }
     val assistants by vm.assistants.collectAsState()
 
     val snackbar = remember { SnackbarHostState() }
@@ -195,7 +208,7 @@ fun AppRoot(vm: ChatViewModel) {
                         onNew = { vm.newConversation() },
                         onOpenSettings = { screen = Screen.Settings },
                         onPickModel = {
-                            if (providers.isEmpty()) {
+                            if (allProviders.isEmpty()) {
                                 editingProvider = null
                                 screen = Screen.ProviderEdit
                             } else showModelPicker = true
@@ -219,7 +232,16 @@ fun AppRoot(vm: ChatViewModel) {
                         savedMessageIds = savedMessageIds,
                         onOpenSavedNote = { msgId ->
                             wikiIndex.notes.firstOrNull { it.source == "chat:$activeId/$msgId" }?.let { openNote(it.id, Screen.Chat) }
-                        }
+                        },
+                        template = activeTemplate,
+                        templates = templates,
+                        onPickTemplate = { showTemplatePicker = true },
+                        onChooseTemplate = { vm.selectTemplate(it) },
+                        streamPhase = streamPhase,
+                        onResendPrompt = { vm.resendLastPrompt() },
+                        onEditPrompt = { vm.editLastPrompt() },
+                        onOpenSpeechSettings = { screen = Screen.Speech },
+                        vocabTerms = vocabulary.map { it.term }
                     )
                 }
             }
@@ -233,7 +255,50 @@ fun AppRoot(vm: ChatViewModel) {
                     onOpenProviders = { screen = Screen.Providers },
                     onOpenAssistants = { screen = Screen.Assistants },
                     onOpenSpeech = { screen = Screen.Speech },
-                    onOpenExportTargets = { exportTargetsReturn = Screen.Settings; screen = Screen.ExportTargets }
+                    onOpenExportTargets = { exportTargetsReturn = Screen.Settings; screen = Screen.ExportTargets },
+                    onOpenTemplates = { openSub(Screen.Templates, Screen.Settings) },
+                    onOpenVocabulary = { openSub(Screen.Vocabulary, Screen.Settings) },
+                    onOpenLocalModels = { openSub(Screen.LocalModels, Screen.Settings) },
+                    templateCount = templates.size,
+                    vocabCount = vocabulary.size,
+                    localModels = localModels.sorted()
+                )
+            }
+            Screen.Templates -> {
+                TemplatesScreen(
+                    templates = templates,
+                    onBack = { screen = settingsReturn },
+                    onUpsert = { vm.upsertTemplate(it) },
+                    onDelete = { vm.deleteTemplate(it) },
+                    onReset = { vm.resetTemplate(it) }
+                )
+            }
+            Screen.Vocabulary -> {
+                VocabularyScreen(
+                    entries = vocabulary,
+                    audioDir = vm.vocabStore.dir,
+                    hasSpeechModel = hasSpeechModel,
+                    defaultLanguage = settings.whisperLanguage,
+                    onBack = { screen = settingsReturn },
+                    onUpsert = { vm.upsertVocab(it) },
+                    onDelete = { vm.deleteVocab(it) },
+                    onImport = { vm.importVocab(it) },
+                    onUpdateVariant = { id, v -> vm.updateVocabVariant(id, v) },
+                    onDeleteVariant = { id, v -> vm.deleteVocabVariant(id, v) },
+                    onRecorded = { id, lang, wav, done -> vm.addRecordedVariant(id, lang, wav, done) }
+                )
+            }
+            Screen.LocalModels -> {
+                LocalModelsScreen(
+                    settings = settings,
+                    manager = vm.localModelManager,
+                    onBack = { screen = settingsReturn },
+                    onChange = { vm.updateSettings(it) },
+                    onUseModel = { file ->
+                        vm.selectModel(com.miniichat.llm.LocalLlm.PROVIDER_ID, file)
+                        vm.showToast("On-device model selected for chat")
+                    },
+                    onUnload = { vm.unloadLocalModel() }
                 )
             }
             Screen.Wiki -> {
@@ -360,9 +425,19 @@ fun AppRoot(vm: ChatViewModel) {
         SnackbarHost(hostState = snackbar, modifier = Modifier.fillMaxSize())
     }
 
+    if (showTemplatePicker) {
+        TemplatePickerSheet(
+            templates = templates,
+            selectedId = activeTemplateId,
+            onPick = { vm.selectTemplate(it) },
+            onManage = { openSub(Screen.Templates, Screen.Chat) },
+            onDismiss = { showTemplatePicker = false }
+        )
+    }
+
     if (showModelPicker) {
         ModelPickerSheet(
-            providers = providers,
+            providers = allProviders,
             activeProviderId = settings.activeProviderId,
             activeModel = settings.activeModel,
             onPick = { pid, m -> vm.selectModel(pid, m) },
