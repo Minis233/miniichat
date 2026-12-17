@@ -18,3 +18,4 @@ rootProject.name = "MiniiChat"
 include(":app")
 include(":whisper-opt")
 include(":whisper-gpu")
+include(":llm-local")

@@ -22,8 +22,15 @@ data class DownloadProgress(val bytes: Long, val total: Long, val error: String?
     val fraction: Float get() = if (total > 0) (bytes.toFloat() / total).coerceIn(0f, 1f) else 0f
 }
 
-/** Downloads / imports / deletes ggml models stored in filesDir/whisper. */
-class WhisperModelManager(context: Context) {
+/**
+ * Downloads / imports / deletes model files in filesDir/<dirName>: ggml Whisper models (*.bin,
+ * default) or GGUF language models (dirName "llm", extension ".gguf").
+ */
+class WhisperModelManager(
+    context: Context,
+    private val dirName: String = "whisper",
+    private val extension: String = ".bin"
+) {
     private val app = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val http = OkHttpClient.Builder()
@@ -32,7 +39,7 @@ class WhisperModelManager(context: Context) {
         .followRedirects(true)
         .build()
 
-    val dir: File get() = File(app.filesDir, "whisper").apply { mkdirs() }
+    val dir: File get() = File(app.filesDir, dirName).apply { mkdirs() }
 
     private val _installed = MutableStateFlow(scanInstalled())
     /** File names (ggml-*.bin) present on disk. */
@@ -46,7 +53,7 @@ class WhisperModelManager(context: Context) {
     fun fileFor(fileName: String): File = File(dir, fileName)
 
     private fun scanInstalled(): Set<String> =
-        dir.listFiles { f -> f.isFile && f.name.endsWith(".bin") }?.map { it.name }?.toSet() ?: emptySet()
+        dir.listFiles { f -> f.isFile && f.name.endsWith(extension) }?.map { it.name }?.toSet() ?: emptySet()
 
     fun refresh() { _installed.value = scanInstalled() }
 
@@ -120,9 +127,9 @@ class WhisperModelManager(context: Context) {
 
     /** Copy a user-supplied ggml .bin (e.g. a fine-tuned model) into the model dir. */
     suspend fun import(uri: Uri, displayName: String): String = withContext(Dispatchers.IO) {
-        var name = displayName.substringAfterLast('/').ifBlank { "custom.bin" }
-        if (!name.endsWith(".bin")) name += ".bin"
-        if (!name.startsWith("ggml-")) name = "ggml-$name"
+        var name = displayName.substringAfterLast('/').ifBlank { "custom$extension" }
+        if (!name.endsWith(extension)) name += extension
+        if (extension == ".bin" && !name.startsWith("ggml-")) name = "ggml-$name"
         val target = fileFor(name)
         app.contentResolver.openInputStream(uri).use { input ->
             requireNotNull(input) { "Cannot open file" }

@@ -23,7 +23,11 @@ data class Message(
     val role: String,
     val content: String,
     val attachments: List<Attachment> = emptyList(),
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    /** Result of the "organise dictation" pre-pass (user messages only), reused on regenerate. */
+    val organized: String? = null,
+    /** Hash of the input [organized] was made from; a different input invalidates it. */
+    val organizedKey: String? = null
 )
 
 @Serializable
@@ -38,5 +42,7 @@ data class Conversation(
     /** Wiki note created from this chat, if any. */
     val wikiNoteId: String? = null,
     /** This chat extends an existing page: replies are full updated pages, Accept updates that note. */
-    val updatesNoteId: String? = null
+    val updatesNoteId: String? = null,
+    /** Document template the replies of this chat follow (null/"" = free answer). */
+    val templateId: String? = null
 )

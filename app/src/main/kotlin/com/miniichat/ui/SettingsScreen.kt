@@ -28,6 +28,9 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Spellcheck
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -65,7 +68,13 @@ fun SettingsScreen(
     onOpenProviders: () -> Unit,
     onOpenAssistants: () -> Unit,
     onOpenSpeech: () -> Unit = {},
-    onOpenExportTargets: () -> Unit = {}
+    onOpenExportTargets: () -> Unit = {},
+    onOpenTemplates: () -> Unit = {},
+    onOpenVocabulary: () -> Unit = {},
+    onOpenLocalModels: () -> Unit = {},
+    templateCount: Int = 0,
+    vocabCount: Int = 0,
+    localModels: List<String> = emptyList()
 ) {
     // Local state seeded once; LaunchedEffect resyncs only when external settings change.
     var system by rememberSaveable { mutableStateOf(settings.systemPrompt) }
@@ -95,106 +104,85 @@ fun SettingsScreen(
         ) {
             Spacer(Modifier.height(4.dp))
 
-            // Providers entry
+            // ── AI models ──
+            SectionHeader(stringResource(R.string.section_ai_models))
             SectionCard {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(onClick = onOpenProviders)
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(Icons.Default.Storage, contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurface)
-                    Spacer(Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(stringResource(R.string.providers),
-                            style = MaterialTheme.typography.titleMedium)
-                        Text("${providers.size} configured",
-                            style = MaterialTheme.typography.bodyMedium,
+                Column {
+                    NavEntry(Icons.Default.Storage, stringResource(R.string.providers),
+                        stringResource(R.string.providers_sub, providers.size), onOpenProviders)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 0.5.dp)
+                    NavEntry(Icons.Default.PhoneAndroid, stringResource(R.string.local_models),
+                        if (localModels.isEmpty()) stringResource(R.string.local_models_sub)
+                        else localModels.joinToString { com.miniichat.llm.LocalModels.label(it) }, onOpenLocalModels)
+                }
+            }
+
+            // ── Documents ──
+            SectionHeader(stringResource(R.string.section_documents))
+            SectionCard {
+                Column {
+                    NavEntry(Icons.Default.Description, stringResource(R.string.templates),
+                        stringResource(R.string.templates_count, templateCount), onOpenTemplates)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 0.5.dp)
+                    val active = assistants.firstOrNull { it.id == settings.activeAssistantId }
+                    NavEntry(Icons.Default.Person, stringResource(R.string.assistants),
+                        active?.let { "${it.avatar}  ${it.name}" } ?: "${assistants.size} assistants", onOpenAssistants)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 0.5.dp)
+                    NavEntry(Icons.Default.Spellcheck, stringResource(R.string.vocabulary),
+                        if (vocabCount == 0) stringResource(R.string.vocabulary_sub)
+                        else stringResource(R.string.vocabulary_count, vocabCount), onOpenVocabulary)
+                }
+            }
+
+            // ── Dictation ──
+            SectionHeader(stringResource(R.string.section_dictation))
+            SectionCard {
+                Column {
+                    NavEntry(Icons.Default.Mic, stringResource(R.string.speech_recognition),
+                        settings.whisperModel.removePrefix("ggml-").removeSuffix(".bin")
+                            .ifBlank { stringResource(R.string.speech_no_model) }, onOpenSpeech)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 0.5.dp)
+                    Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                        WikiToggle(stringResource(R.string.dictation_cleanup), stringResource(R.string.dictation_cleanup_hint),
+                            settings.transcriptCleanup) { v -> onChange { it.copy(transcriptCleanup = v) } }
+                        Spacer(Modifier.height(8.dp))
+                        Text(stringResource(R.string.dictation_organize), style = MaterialTheme.typography.bodyLarge)
+                        Text(stringResource(R.string.dictation_organize_hint), style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    Icon(Icons.Default.ChevronRight, contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-
-            // Assistants entry
-            SectionCard {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(onClick = onOpenAssistants)
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(Icons.Default.Person, contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurface)
-                    Spacer(Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(stringResource(R.string.assistants),
-                            style = MaterialTheme.typography.titleMedium)
-                        val active = assistants.firstOrNull { it.id == settings.activeAssistantId }
-                        Text(
-                            active?.let { "${it.avatar}  ${it.name}" }
-                                ?: "${assistants.size} assistants",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        Spacer(Modifier.height(6.dp))
+                        SegmentedRow(
+                            options = listOf(
+                                "off" to stringResource(R.string.dictation_organize_off),
+                                "auto" to stringResource(R.string.dictation_organize_auto),
+                                "always" to stringResource(R.string.dictation_organize_always)
+                            ),
+                            selectedKey = settings.organizeMode,
+                            onSelect = { k -> onChange { it.copy(organizeMode = k) } }
                         )
+                        if (settings.organizeMode != "off") {
+                            Spacer(Modifier.height(8.dp))
+                            Text(stringResource(R.string.dictation_organize_engine), style = MaterialTheme.typography.labelLarge)
+                            Spacer(Modifier.height(4.dp))
+                            SegmentedRow(
+                                options = listOf(
+                                    "main" to stringResource(R.string.dictation_engine_main),
+                                    "local" to stringResource(R.string.dictation_engine_local)
+                                ),
+                                selectedKey = settings.organizeEngine,
+                                onSelect = { k -> onChange { it.copy(organizeEngine = k) } }
+                            )
+                            if (settings.organizeEngine == "local") {
+                                Text(
+                                    if (localModels.isEmpty()) stringResource(R.string.dictation_engine_local_none)
+                                    else com.miniichat.llm.LocalModels.label(
+                                        settings.organizeLocalModel.takeIf { it in localModels } ?: localModels.first()),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (localModels.isEmpty()) MaterialTheme.colorScheme.error
+                                            else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                     }
-                    Icon(Icons.Default.ChevronRight, contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-
-            // Integrations / export entry
-            SectionCard {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(onClick = onOpenExportTargets)
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(Icons.Default.CloudUpload, contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurface)
-                    Spacer(Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(stringResource(R.string.export_targets),
-                            style = MaterialTheme.typography.titleMedium)
-                        Text(stringResource(R.string.export_targets_sub),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    Icon(Icons.Default.ChevronRight, contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-
-            // Speech recognition entry
-            SectionCard {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(onClick = onOpenSpeech)
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(Icons.Default.Mic, contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurface)
-                    Spacer(Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(stringResource(R.string.speech_recognition),
-                            style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            settings.whisperModel.removePrefix("ggml-").removeSuffix(".bin")
-                                .ifBlank { stringResource(R.string.speech_no_model) },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Icon(Icons.Default.ChevronRight, contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
 
@@ -224,19 +212,34 @@ fun SettingsScreen(
                         )
                     }
                     Spacer(Modifier.height(16.dp))
-                    Text(
-                        "${stringResource(R.string.setting_temperature)}: ${"%.2f".format(temperature)}",
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                    Slider(
-                        value = temperature,
-                        onValueChange = {
-                            temperature = it
-                            onChange { s -> s.copy(temperature = it) }
-                        },
-                        valueRange = 0f..2f,
-                        steps = 19
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(stringResource(R.string.setting_send_temperature),
+                                style = MaterialTheme.typography.bodyLarge)
+                            Text(stringResource(R.string.setting_send_temperature_hint),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = settings.sendTemperature,
+                            onCheckedChange = { v -> onChange { s -> s.copy(sendTemperature = v) } }
+                        )
+                    }
+                    if (settings.sendTemperature) {
+                        Text(
+                            "${stringResource(R.string.setting_temperature)}: ${"%.2f".format(temperature)}",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        Slider(
+                            value = temperature,
+                            onValueChange = {
+                                temperature = it
+                                onChange { s -> s.copy(temperature = it) }
+                            },
+                            valueRange = 0f..2f,
+                            steps = 19
+                        )
+                    }
                     Spacer(Modifier.height(8.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
@@ -256,8 +259,8 @@ fun SettingsScreen(
                 }
             }
 
-            // Wiki
-            SectionHeader(stringResource(R.string.wiki))
+            // Wiki & export
+            SectionHeader(stringResource(R.string.section_wiki_export))
             SectionCard {
                 Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
                     WikiToggle(stringResource(R.string.wiki_set_context), stringResource(R.string.wiki_set_context_hint),
@@ -325,6 +328,7 @@ fun SettingsScreen(
                         options = listOf(
                             "system" to stringResource(R.string.setting_language_system),
                             "en" to stringResource(R.string.setting_language_en),
+                            "de" to "Deutsch",
                             "zh" to stringResource(R.string.setting_language_zh)
                         ),
                         selectedKey = settings.language,
@@ -352,6 +356,23 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(40.dp))
         }
+    }
+}
+
+@Composable
+private fun NavEntry(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, subtitle: String, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSurface)
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+        }
+        Icon(Icons.Default.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

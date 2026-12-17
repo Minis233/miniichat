@@ -187,7 +187,8 @@ object TranscriptionManager {
                 language = s.whisperLanguage,
                 threads = s.whisperThreads,
                 translate = s.whisperTranslate,
-                initialPrompt = s.whisperPrompt,
+                initialPrompt = com.miniichat.dictation.Vocabulary.whisperPrompt(
+                    s.whisperPrompt, com.miniichat.data.VocabStore.get(app).entries.value),
                 fastShortAudio = s.whisperFastShort
             ),
             onProgress = { p -> _state.value = _state.value?.copy(progress = p, phase = "transcribing", queued = queuedCount() - 1) },
@@ -216,6 +217,22 @@ object TranscriptionManager {
             )
         }
         DraftRepository.flush()
+    }
+
+    /**
+     * Transcribe a short clip right away (vocabulary reference recordings). No glossary prompt,
+     * so the result shows how Whisper hears the word without help. Waits if a job is running.
+     */
+    suspend fun transcribeClip(wav: File, language: String): String {
+        val s = settings.settings.first()
+        val model = modelFile(s.whisperModel)
+            ?: throw IllegalStateException("No speech model installed (Settings → Speech recognition)")
+        return transcriber.transcribeWav(
+            modelFile = model, wav = wav,
+            opts = TranscribeOptions(language = language.ifBlank { "auto" }, threads = s.whisperThreads,
+                translate = false, initialPrompt = "", fastShortAudio = s.whisperFastShort),
+            onProgress = {}, onPartial = {}
+        ).trim()
     }
 
     private fun modelFile(name: String): File? =
